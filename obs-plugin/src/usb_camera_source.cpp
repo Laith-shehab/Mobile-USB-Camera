@@ -10,6 +10,7 @@
 #include "core/packet_client.hpp"
 #include "stream_config.hpp"
 
+#include <algorithm>
 #include <media-io/video-io.h>
 #include <obs-module.h>
 #include <util/platform.h>
@@ -51,9 +52,20 @@ public:
             fallback_ = parse_fallback(obs_data_get_string(settings, "audio_fallback"));
         }
         obs_source_set_async_unbuffered(source_, obs_data_get_bool(settings, "low_latency"));
-        if (!running_ || port != port_) {
+        std::string host = obs_data_get_string(settings, "wifi_ip");
+        host.erase(std::remove(host.begin(), host.end(), ' '), host.end());
+        std::string pin;
+        for (const char* c = obs_data_get_string(settings, "wifi_pin"); *c; ++c)
+            if (*c >= '0' && *c <= '9' && pin.size() < 12) pin += *c;
+        if (host.empty()) {
+            host = "127.0.0.1"; // USB cable.
+            pin.clear();
+        }
+        if (!running_ || port != port_ || host != host_ || pin != pin_) {
             stop();
             port_ = port;
+            host_ = host;
+            pin_ = pin;
             start();
         }
     }
@@ -132,6 +144,8 @@ private:
         worker_ = std::thread([this] { decode_loop(); });
         muc::PacketClient::Options options;
         options.port = port_;
+        options.host = host_;
+        options.pin = pin_;
         client_.start(
             options,
             [this](muc::Packet&& packet) { queue_.push(std::move(packet), os_gettime_ns()); },
@@ -318,6 +332,8 @@ private:
 
     obs_source_t* source_;
     std::uint16_t port_ = 8554;
+    std::string host_ = "127.0.0.1";
+    std::string pin_;
     muc::PacketClient client_;
     muc::MediaQueue queue_;
     std::thread worker_;
@@ -372,6 +388,8 @@ obs_properties_t* get_properties(void* data)
     }
     obs_properties_add_text(props, "about", "Mobile USB Camera - made by Laith Shehab", OBS_TEXT_INFO);
     obs_properties_add_int(props, "port", obs_module_text("Port"), 1024, 65535, 1);
+    obs_properties_add_text(props, "wifi_ip", obs_module_text("WifiIp"), OBS_TEXT_DEFAULT);
+    obs_properties_add_text(props, "wifi_pin", obs_module_text("WifiPin"), OBS_TEXT_DEFAULT);
     obs_property_t* audio = obs_properties_add_list(props, "audio_fallback", obs_module_text("AudioFallback"),
                                                     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
     obs_property_list_add_string(audio, obs_module_text("AudioNone"), "none");

@@ -77,6 +77,17 @@ def read_controls(conn, args):
 
 
 def serve(conn, units, args):
+    if args.pin:
+        conn.settimeout(5)
+        head = conn.recv(HEADER.size, socket.MSG_WAITALL)
+        length, kind, _ = HEADER.unpack(head)
+        message = json.loads(conn.recv(min(length, 256), socket.MSG_WAITALL))
+        if kind != 3 or message.get("command") != "auth" or message.get("pin") != args.pin:
+            print("wrong PIN", flush=True)
+            conn.close()
+            return
+        print("PIN accepted", flush=True)
+        conn.settimeout(None)
     lock = threading.Lock()
     threading.Thread(target=read_controls, args=(conn, args), daemon=True).start()
     if args.android_like:
@@ -129,6 +140,7 @@ def main():
     p.add_argument("--android-like", action="store_true", help="copy the current Android app's gaps")
     p.add_argument("--audio-clock-offset", type=float, default=0.0, help="seconds added to audio timestamps")
     p.add_argument("--disconnect-after", type=float, default=0.0, help="drop each session after N seconds")
+    p.add_argument("--pin", default="", help="require this PIN first, like Wi-Fi mode")
     p.add_argument("--audio-only", action="store_true", help="behave like the microphone-only mode")
     p.add_argument("--corrupt-first", action="store_true", help="send garbage to the first client")
     args = p.parse_args()

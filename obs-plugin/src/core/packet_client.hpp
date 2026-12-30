@@ -32,6 +32,8 @@ enum class LinkState { Connecting, WaitingForPhone, Streaming, ProtocolError, St
 class PacketClient {
 public:
     struct Options {
+        std::string host = "127.0.0.1"; // The phone's IPv4 address when using Wi-Fi.
+        std::string pin;                // Required by the phone for Wi-Fi only.
         std::uint16_t port = 8554;
         int idle_timeout_ms = 5000; // Silence this long means the link is dead.
     };

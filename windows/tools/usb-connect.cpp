@@ -2,10 +2,16 @@
 //
 // usb-connect.exe: a small window that keeps port 8554 forwarded to the phone.
 // Looks for adb.exe and iproxy.exe next to itself, then on PATH.
+#include <winsock2.h>
 #include <windows.h>
+#include <setupapi.h>
 #include <shellapi.h>
 
+#include "diagnose.hpp"
+
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -13,9 +19,7 @@
 namespace {
 
 constexpr UINT WM_STATUS = WM_APP + 1;
-constexpr int ID_GET_TOOL = 100;
 constexpr int ID_FOLDER = 101;
-const char* const TOOL_PAGE = "https://github.com/libimobiledevice-win32/imobiledevice-net/releases/tag/v1.3.17";
 
 struct Status {
     COLORREF color = RGB(245, 166, 35);
@@ -26,6 +30,10 @@ struct Status {
 std::mutex status_lock;
 Status status;
 HWND window;
+HWND port_box;
+std::atomic<int> port{8554};
+constexpr int ID_PORT = 102;
+const char* const SETTINGS_KEY = "Software\\MobileUSBCamera";
 int dpi = 96;
 
 int px(int value) { return MulDiv(value, dpi, 96); }
@@ -106,6 +114,25 @@ std::string android_serial(const std::string& listing, std::string& problem)
     return {};
 }
 
+// idevice_id prints one identifier per line; error messages contain spaces.
+bool lists_a_device(const std::string& listing)
+{
+    std::size_t length = 0;
+    bool spaced = false;
+    for (const char c : listing + "\n") {
+        if (c == '\n') {
+            if (!spaced && length >= 24) return true;
+            length = 0;
+            spaced = false;
+        } else if (c == ' ') {
+            spaced = true;
+        } else if (c != '\r') {
+            ++length;
+        }
+    }
+    return false;
+}
+
 void show(COLORREF color, const std::string& title, const std::string& detail)
 {
     {
@@ -113,6 +140,41 @@ void show(COLORREF color, const std::string& title, const std::string& detail)
         status = {color, title, detail};
     }
     PostMessageA(window, WM_STATUS, 0, 0);
+}
+
+// Apple's service (from iTunes or Apple Devices) listens on this local port.
+bool apple_service_answers()
+{
+    const SOCKET socket_handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket_handle == INVALID_SOCKET) return false;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(27015);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool ok = connect(socket_handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    closesocket(socket_handle);
+    return ok;
+}
+
+// Looks at the USB devices Windows sees, even ones without a working driver.
+void scan_usb(bool& apple, bool& android)
+{
+    static const char* const ANDROID_MAKERS[] = {"VID_18D1", "VID_04E8", "VID_2717", "VID_12D1", "VID_22D9",
+                                                 "VID_2A70", "VID_2D95", "VID_0BB4", "VID_22B8", "VID_0FCE"};
+    apple = android = false;
+    HDEVINFO devices = SetupDiGetClassDevsA(nullptr, "USB", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (devices == INVALID_HANDLE_VALUE) return;
+    SP_DEVINFO_DATA device{};
+    device.cbSize = sizeof(device);
+    for (DWORD index = 0; SetupDiEnumDeviceInfo(devices, index, &device); ++index) {
+        char id[256] = {};
+        if (!SetupDiGetDeviceInstanceIdA(devices, &device, id, sizeof(id) - 1, nullptr)) continue;
+        const std::string value(id);
+        if (value.find("VID_05AC&PID_12") != std::string::npos) apple = true; // iPhone and iPad
+        for (const char* maker : ANDROID_MAKERS)
+            if (value.find(maker) != std::string::npos) android = true;
+    }
+    SetupDiDestroyDeviceInfoList(devices);
 }
 
 void watch()
@@ -125,49 +187,60 @@ void watch()
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
 
     PROCESS_INFORMATION proxy{};
+    int used_port = 0;
     for (;; Sleep(2000)) {
+        const std::string number = std::to_string(port.load());
+        if (used_port != port.load()) {
+            // A new port needs a new tunnel.
+            if (proxy.hProcess) {
+                TerminateProcess(proxy.hProcess, 0);
+                WaitForSingleObject(proxy.hProcess, 2000);
+            }
+            used_port = port.load();
+        }
         const std::string adb = find_tool("adb.exe");
         const std::string iproxy = find_tool("iproxy.exe");
         const std::string list_iphones = find_tool("idevice_id.exe");
-        if (adb.empty() && iproxy.empty()) {
-            show(red, "Phone tool missing",
-                 "iPhone: click \"Get iPhone tool\", then extract all files into \"Open folder\".");
-            continue;
-        }
-        std::string problem;
-        const std::string serial = adb.empty() ? "" : android_serial(run("\"" + adb + "\" devices"), problem);
+        muc::Facts facts;
+        facts.adb_tool = !adb.empty();
+        facts.iproxy_tool = !iproxy.empty();
+        facts.can_list_iphone = !list_iphones.empty();
+        scan_usb(facts.apple_usb, facts.android_usb);
+        const std::string serial =
+            adb.empty() ? "" : android_serial(run("\"" + adb + "\" devices"), facts.adb_problem);
+        facts.android_ready = !serial.empty();
         const bool proxy_alive = proxy.hProcess && WaitForSingleObject(proxy.hProcess, 0) == WAIT_TIMEOUT;
-        if (!serial.empty()) {
+        std::string tunnel_problem;
+        if (facts.android_ready) {
             if (proxy_alive) TerminateProcess(proxy.hProcess, 0); // Frees the port for adb.
-            run("\"" + adb + "\" -s " + serial + " forward tcp:8554 tcp:8554");
-            show(green, "Android phone connected", "Tap START on the phone, then check OBS.");
-        } else if (!iproxy.empty()) {
+            run("\"" + adb + "\" -s " + serial + " forward tcp:" + number + " tcp:" + number);
+        } else if (facts.iproxy_tool) {
+            facts.apple_service = apple_service_answers();
             if (!proxy_alive) {
                 if (proxy.hProcess) {
                     CloseHandle(proxy.hProcess);
                     CloseHandle(proxy.hThread);
                     proxy = {};
                 }
-                if (!adb.empty()) run("\"" + adb + "\" forward --remove tcp:8554");
-                if (start("\"" + iproxy + "\" 8554 8554", proxy, nullptr))
+                if (!adb.empty()) run("\"" + adb + "\" forward --remove tcp:" + number);
+                if (start("\"" + iproxy + "\" " + number + " " + number, proxy, nullptr))
                     AssignProcessToJobObject(job, proxy.hProcess);
-                else {
-                    show(red, "iPhone tool did not start", "Extract ALL files from the download, not only iproxy.exe.");
-                    continue;
-                }
+                else
+                    tunnel_problem = "The iPhone tool did not start. Run the installer again.";
                 Sleep(500);
             }
             if (proxy.hProcess && WaitForSingleObject(proxy.hProcess, 0) != WAIT_TIMEOUT)
-                show(red, "iPhone tool stopped", "Port 8554 may be in use, or some tool files are missing.");
-            else if (!list_iphones.empty() &&
-                     run("\"" + list_iphones + "\" -l").find_first_not_of(" \r\n") == std::string::npos)
-                show(orange, "No iPhone found", "Plug in the cable, unlock the iPhone and tap Trust.");
-            else
-                show(green, "USB link ready", "Tap the red button on the iPhone, then check OBS.");
-        } else {
-            show(orange, "Waiting for Android phone",
-                 problem.empty() ? "Plug it in and turn on USB debugging." : problem);
+                tunnel_problem = "Port " + number + " may be in use. Try another port.";
+            if (facts.can_list_iphone && facts.apple_service)
+                facts.iphone_listed = lists_a_device(run("\"" + list_iphones + "\" -l"));
         }
+
+        const muc::Advice advice = muc::diagnose(facts);
+        if (!tunnel_problem.empty() && !facts.android_ready && (facts.apple_usb || facts.iphone_listed))
+            show(red, "USB link failed", tunnel_problem);
+        else
+            show(advice.level == muc::Level::ok ? green : advice.level == muc::Level::wait ? orange : red,
+                 advice.title, advice.detail);
     }
 }
 
@@ -219,6 +292,7 @@ void paint(HDC dc)
     text(dc, "1.  Plug the phone into this PC\n2.  Open the app and tap Start\n"
              "3.  In OBS add the source \"Mobile USB Camera\"",
          24, 220, 412, 80, 15, FW_NORMAL, RGB(225, 233, 248));
+    text(dc, "USB port:", 250, 346, 80, 22, 14, FW_NORMAL, RGB(225, 233, 248));
     text(dc, "Keep this window open (you can minimize it).", 24, 304, 412, 22, 13, FW_NORMAL,
          RGB(150, 170, 205));
 }
@@ -235,6 +309,9 @@ LRESULT CALLBACK handle(HWND target, UINT message, WPARAM wparam, LPARAM lparam)
     switch (message) {
     case WM_STATUS:
         InvalidateRect(target, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(target); // Leaving the port box applies it.
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -255,7 +332,17 @@ LRESULT CALLBACK handle(HWND target, UINT message, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_COMMAND:
-        if (LOWORD(wparam) == ID_GET_TOOL) ShellExecuteA(target, "open", TOOL_PAGE, nullptr, nullptr, SW_SHOWNORMAL);
+        if (LOWORD(wparam) == ID_PORT && HIWORD(wparam) == EN_KILLFOCUS) {
+            char value[8] = {};
+            GetWindowTextA(port_box, value, sizeof(value));
+            const int chosen = std::atoi(value);
+            if (chosen >= 1024 && chosen <= 65535) {
+                const DWORD stored = static_cast<DWORD>(chosen);
+                port = chosen;
+                RegSetKeyValueA(HKEY_CURRENT_USER, SETTINGS_KEY, "Port", REG_DWORD, &stored, sizeof(stored));
+            }
+            SetWindowTextA(port_box, std::to_string(port.load()).c_str());
+        }
         if (LOWORD(wparam) == ID_FOLDER)
             ShellExecuteA(target, "open", own_folder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return 0;
@@ -275,6 +362,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_state)
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
     SetProcessDPIAware();
+    WSADATA sockets;
+    WSAStartup(MAKEWORD(2, 2), &sockets); // For the Apple service check.
     HDC screen = GetDC(nullptr);
     dpi = GetDeviceCaps(screen, LOGPIXELSX);
     ReleaseDC(nullptr, screen);
@@ -294,8 +383,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_state)
                            size.right - size.left, size.bottom - size.top, nullptr, nullptr, instance, nullptr);
     if (!window) return 1;
     HFONT face = font(14, FW_NORMAL);
-    button(window, "Get iPhone tool", ID_GET_TOOL, 24, face);
-    button(window, "Open folder", ID_FOLDER, 236, face);
+    button(window, "Open folder", ID_FOLDER, 24, face);
+    DWORD stored = 0, stored_size = sizeof(stored);
+    if (RegGetValueA(HKEY_CURRENT_USER, SETTINGS_KEY, "Port", RRF_RT_REG_DWORD, nullptr, &stored, &stored_size) ==
+            ERROR_SUCCESS && stored >= 1024 && stored <= 65535)
+        port = static_cast<int>(stored);
+    port_box = CreateWindowA("EDIT", std::to_string(port.load()).c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER,
+                             px(336), px(344), px(100), px(26), window,
+                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_PORT)), nullptr, nullptr);
+    SendMessageA(port_box, WM_SETFONT, reinterpret_cast<WPARAM>(face), TRUE);
+    SendMessageA(port_box, EM_SETLIMITTEXT, 5, 0);
     ShowWindow(window, show_state);
     std::thread(watch).detach();
 

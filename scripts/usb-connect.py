@@ -81,7 +81,7 @@ class Forwarder:
     def forward(self, platform, device):
         local = self.args.port
         if platform == "android":
-            result = run(["adb", "-s", device, "forward", f"tcp:{local}", f"tcp:{PHONE_PORT}"])
+            result = run(["adb", "-s", device, "forward", f"tcp:{local}", f"tcp:{self.args.port}"])
             if result.returncode != 0:
                 self.say(f"adb forward failed: {result.stderr.strip()}")
                 return False
@@ -89,7 +89,7 @@ class Forwarder:
             if not shutil.which("iproxy"):
                 self.say("iproxy was not found on PATH (install libimobiledevice).")
                 return False
-            self.iproxy = subprocess.Popen(["iproxy", "-u", device, str(local), str(PHONE_PORT)])
+            self.iproxy = subprocess.Popen(["iproxy", "-u", device, str(local), str(self.args.port)])
             time.sleep(0.5)
             if self.iproxy.poll() is not None:
                 self.say(f"iproxy exited. Is port {local} already in use?")
@@ -103,7 +103,7 @@ class Forwarder:
         if platform == "ios":
             return self.iproxy is not None and self.iproxy.poll() is None
         listing = run(["adb", "forward", "--list"]).stdout.split("\n")
-        return f"{device} tcp:{self.args.port} tcp:{PHONE_PORT}" in [line.strip() for line in listing]
+        return f"{device} tcp:{self.args.port} tcp:{self.args.port}" in [line.strip() for line in listing]
 
     def drop(self):
         if self.active and self.active[0] == "android":
@@ -129,7 +129,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--platform", choices=["auto", "android", "ios"], default="auto")
     parser.add_argument("--device", help="adb serial or iPhone UDID")
-    parser.add_argument("--port", type=int, default=PHONE_PORT, help="local port (match the OBS source)")
+    parser.add_argument("--port", type=int, default=PHONE_PORT, help="port (same as on the phone and in OBS)")
     parser.add_argument("--once", action="store_true", help="Android only: forward once and exit")
     args = parser.parse_args()
 

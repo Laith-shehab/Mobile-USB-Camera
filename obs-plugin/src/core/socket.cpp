@@ -81,9 +81,11 @@ bool Socket::wait(bool for_write, int timeout_ms)
 #endif
 }
 
-bool Socket::connect_loopback(std::uint16_t port, int timeout_ms)
+bool Socket::connect_to(const std::string& host, std::uint16_t port, int timeout_ms)
 {
     close();
+    sockaddr_in address{};
+    if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) return false;
     const Native s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #ifdef _WIN32
     if (s == INVALID_SOCKET) return false;
@@ -102,10 +104,8 @@ bool Socket::connect_loopback(std::uint16_t port, int timeout_ms)
     const int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
 
-    sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     if (::connect(s, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
         if (!would_block() || !wait(true, timeout_ms)) {

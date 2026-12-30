@@ -62,10 +62,11 @@ void PacketClient::run()
     int backoff_ms = 250;
     while (!stopping_) {
         if (last_state_ == LinkState::Stopped)
-            report(LinkState::Connecting, "Connecting to 127.0.0.1:" + std::to_string(options_.port));
-        if (!socket.connect_loopback(options_.port, 500)) {
-            report(LinkState::Connecting, "Nothing is listening on port " + std::to_string(options_.port) +
-                                              ". Run usb-connect.py.");
+            report(LinkState::Connecting, "Connecting to " + options_.host + ":" + std::to_string(options_.port));
+        if (!socket.connect_to(options_.host, options_.port, options_.host == "127.0.0.1" ? 500 : 2000)) {
+            report(LinkState::Connecting, "Cannot reach " + options_.host + " port " + std::to_string(options_.port) +
+                                              (options_.host == "127.0.0.1" ? ". Open \"Connect phone to OBS\"."
+                                                                            : ". Check the phone's IP and Wi-Fi."));
         } else {
             session(socket);
             // adb and iproxy accept the PC connection even when the phone app is
@@ -87,6 +88,10 @@ void PacketClient::run()
 void PacketClient::session(Socket& socket)
 {
     std::uint8_t header_bytes[protocol::kHeaderSize];
+    if (!options_.pin.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        controls_.push_front("{\"command\":\"auth\",\"pin\":\"" + options_.pin + "\"}");
+    }
     while (!stopping_) {
         if (!read_exact(socket, header_bytes, sizeof(header_bytes))) break;
 
@@ -103,7 +108,8 @@ void PacketClient::session(Socket& socket)
         report(LinkState::Streaming, "Phone connected");
         on_packet_(std::move(packet));
     }
-    if (!stopping_) report(LinkState::WaitingForPhone, "Waiting for the phone app to stream");
+    if (!stopping_) report(LinkState::WaitingForPhone, options_.host == "127.0.0.1" ? "Waiting for the phone app to stream"
+                                                                       : "Waiting for the phone. Check the PIN and tap Start.");
 }
 
 bool PacketClient::read_exact(Socket& socket, std::uint8_t* out, std::size_t size)
